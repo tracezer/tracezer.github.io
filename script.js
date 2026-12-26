@@ -102,7 +102,11 @@
     /* Safety net: content living in the bottom sliver of the page would never
        enter the shrunk observation area, so release it at the end of the scroll. */
     var flushPending = function () {
-      if (!pending.length) return;
+      if (!pending.length) {
+        window.removeEventListener('scroll', flushPending);
+        window.removeEventListener('resize', flushPending);
+        return;
+      }
       if (window.innerHeight + window.scrollY < document.documentElement.scrollHeight - 4) return;
       pending.slice().forEach(reveal);
     };
@@ -201,8 +205,10 @@
   }
 
   /* =======================================================
-     4. Cinematics — one rAF loop drives the silk drift,
-        the scroll progress bar and the custom cursor
+     4. Cinematics — one on-demand rAF loop. It wakes on
+        pointer/scroll/hover, reads layout before writing, and
+        parks itself as soon as the silk + cursor settle.
+        Drives the silk drift, scroll progress and cursor.
      ======================================================= */
   function initCinematics() {
     var silkField   = $('[data-silk-field]');
@@ -215,71 +221,58 @@
     var useCursor = !!(cursor && dot && ring && finePointer && !reduceMotion);
     var HOVERABLE = 'a, button, [data-cursor-hover]';
 
+    /* Cached page height — measured only on resize / font swap, never per frame. */
+    var scrollMax = 1;
+    function measure() {
+      scrollMax = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+    }
+
+    function paintProgress() {
+      if (!progressBar) return;
+      var pct = clamp(window.scrollY / scrollMax, 0, 1) * 100;
+      progressBar.style.width = pct.toFixed(2) + '%';
+    }
+
     /* -- pointer state for silk + cursor -- */
     var pointer = { x: 0, y: 0 };
-    window.addEventListener('pointermove', function (event) {
-      pointer.x = (event.clientX / window.innerWidth - 0.5) * 46;
-      pointer.y = (event.clientY / window.innerHeight - 0.5) * 36;
-      if (useCursor) {
-        cursor.classList.add('is-active');
-        cursorTarget.x = event.clientX;
-        cursorTarget.y = event.clientY;
-      }
-    }, { passive: true });
+    var silk = { x: 0, y: 0, ribbon: 0 };
+    var lastScrollY = window.scrollY;
 
-    /* -- cursor state -- */
     var cursorTarget = { x: window.innerWidth / 2, y: window.innerHeight / 2 };
     var dotPos = { x: cursorTarget.x, y: cursorTarget.y };
     var ringPos = { x: cursorTarget.x, y: cursorTarget.y };
     var dotScale = 1, ringScale = 0, targetDotScale = 1, targetRingScale = 0;
 
-    if (useCursor) {
-      document.addEventListener('pointerover', function (event) {
-        if (event.target.closest && event.target.closest(HOVERABLE)) {
-          cursor.classList.add('is-hovering');
-          targetDotScale = 0;
-          targetRingScale = 1;
-        }
-      });
-      document.addEventListener('pointerout', function (event) {
-        if (event.target.closest && event.target.closest(HOVERABLE)) {
-          cursor.classList.remove('is-hovering');
-          targetDotScale = 1;
-          targetRingScale = 0;
-        }
-      });
-      document.addEventListener('pointerleave', function () { cursor.classList.remove('is-active'); });
-      document.addEventListener('pointerenter', function () { cursor.classList.add('is-active'); });
-    }
+    var rafId = 0;
 
-    var silk = { x: 0, y: 0, ribbon: 0 };
+    function frame() {
+      rafId = 0;
 
-    (function frame() {
-      requestAnimationFrame(frame);
-
+      /* ---- read first ---- */
       var y = window.scrollY;
-      var animating = !reduceMotion;
+      var scrollMoved = y !== lastScrollY;
+      lastScrollY = y;
 
-      /* ---------- silk background parallax ---------- */
-      if (silkField && animating) {
+      var busy = false;
+
+      /* ---- silk background parallax (lerp while the gap is > 0.05px) ---- */
+      if (silkField && !reduceMotion) {
+        var drift = -(y * 0.022);
         silk.x += (pointer.x - silk.x) * 0.075;
         silk.y += (pointer.y - silk.y) * 0.075;
-        silk.ribbon += (Math.min(y * -0.045, 0) - silk.ribbon) * 0.075;
+        var ribbonTarget = Math.min(y * -0.045, 0);
+        silk.ribbon += (ribbonTarget - silk.ribbon) * 0.075;
 
-        var drift = -(y * 0.022);
+        if (Math.abs(pointer.x - silk.x) > 0.05 || Math.abs(pointer.y - silk.y) > 0.05 ||
+            Math.abs(ribbonTarget - silk.ribbon) > 0.05 || scrollMoved) {
+          busy = true;
+        }
+
         silkField.style.transform = 'translate3d(' + silk.x.toFixed(2) + 'px,' + (silk.y + drift).toFixed(2) + 'px,0)';
         if (ribbons) ribbons.style.transform = 'translate3d(0,' + silk.ribbon.toFixed(2) + 'px,0)';
       }
 
-      /* ---------- scroll progress bar ----------
-         Read at the top of the frame (before any writes) so the denominator is
-         always current, even after fonts land or content reflows. */
-      if (progressBar) {
-        var maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
-        progressBar.style.width = (clamp(y / maxScroll, 0, 1) * 100).toFixed(2) + '%';
-      }
-
-      /* ---------- custom cursor ---------- */
+      /* ---- custom cursor ---- */
       if (useCursor) {
         dotPos.x  += (cursorTarget.x - dotPos.x) * 0.32;
         dotPos.y  += (cursorTarget.y - dotPos.y) * 0.32;
@@ -288,10 +281,76 @@
         dotScale  += (targetDotScale - dotScale) * 0.2;
         ringScale += (targetRingScale - ringScale) * 0.2;
 
+        if (Math.abs(cursorTarget.x - dotPos.x) > 0.1 || Math.abs(cursorTarget.y - dotPos.y) > 0.1 ||
+            Math.abs(cursorTarget.x - ringPos.x) > 0.1 || Math.abs(cursorTarget.y - ringPos.y) > 0.1 ||
+            Math.abs(targetDotScale - dotScale) > 0.005 || Math.abs(targetRingScale - ringScale) > 0.005) {
+          busy = true;
+        }
+
         dot.style.transform = 'translate3d(' + dotPos.x.toFixed(2) + 'px,' + dotPos.y.toFixed(2) + 'px,0) scale(' + dotScale.toFixed(3) + ')';
         ring.style.transform = 'translate3d(' + ringPos.x.toFixed(2) + 'px,' + ringPos.y.toFixed(2) + 'px,0) scale(' + ringScale.toFixed(3) + ')';
       }
-    })();
+
+      if (busy) rafId = requestAnimationFrame(frame);
+    }
+
+    function wake() {
+      if (!rafId) rafId = requestAnimationFrame(frame);
+    }
+
+    /* -- events that wake the loop -- */
+    if (!reduceMotion) {
+      window.addEventListener('pointermove', function (event) {
+        pointer.x = (event.clientX / window.innerWidth - 0.5) * 46;
+        pointer.y = (event.clientY / window.innerHeight - 0.5) * 36;
+        if (useCursor) {
+          cursor.classList.add('is-active');
+          cursorTarget.x = event.clientX;
+          cursorTarget.y = event.clientY;
+        }
+        wake();
+      }, { passive: true });
+    }
+
+    window.addEventListener('scroll', function () {
+      paintProgress();
+      wake();
+    }, { passive: true });
+
+    window.addEventListener('resize', function () {
+      measure();
+      paintProgress();
+      wake();
+    }, { passive: true });
+
+    if (document.fonts && document.fonts.ready) {
+      document.fonts.ready.then(function () { measure(); paintProgress(); });
+    }
+
+    if (useCursor) {
+      document.addEventListener('pointerover', function (event) {
+        if (event.target.closest && event.target.closest(HOVERABLE)) {
+          cursor.classList.add('is-hovering');
+          targetDotScale = 0;
+          targetRingScale = 1;
+          wake();
+        }
+      });
+      document.addEventListener('pointerout', function (event) {
+        if (event.target.closest && event.target.closest(HOVERABLE)) {
+          cursor.classList.remove('is-hovering');
+          targetDotScale = 1;
+          targetRingScale = 0;
+          wake();
+        }
+      });
+      document.addEventListener('pointerleave', function () { cursor.classList.remove('is-active'); });
+      document.addEventListener('pointerenter', function () { cursor.classList.add('is-active'); });
+    }
+
+    measure();
+    paintProgress();
+    wake();
   }
 
   /* =======================================================
