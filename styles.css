@@ -281,7 +281,7 @@ button:focus-visible {
   z-index: 50;
   border-bottom: 1px solid transparent;
   background: linear-gradient(180deg, rgba(9, 10, 12, 0.62), transparent);
-  transition: background 500ms ease, border-color 500ms ease, backdrop-filter 500ms ease;
+  transition: background 500ms ease, border-color 500ms ease;
 }
 .site-header--scrolled {
   border-color: var(--line-soft);
